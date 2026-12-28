@@ -29,6 +29,9 @@ type ReconcileInput struct {
 	RenewWithin time.Duration
 	ExcludeList map[string]bool
 	Targeted    []string
+	// IncludeUndeclared renews expiring memberships not covered by any
+	// rule. When false they are reported as "skipped".
+	IncludeUndeclared bool
 }
 
 // ReconcileAction describes a single action to take (or skip) for a
@@ -36,7 +39,7 @@ type ReconcileInput struct {
 type ReconcileAction struct {
 	Rule       Rule
 	Assignment *Assignment
-	Action     string // "renew", "request", "current", "excluded"
+	Action     string // "renew", "request", "current", "skipped", "excluded"
 	Reason     string // human-readable explanation
 }
 
@@ -48,9 +51,10 @@ type ReconcileAction struct {
 //   - Rules matched to existing assignments: renew if expiring or
 //     targeted, otherwise mark current.
 //   - Rules with no matching assignment: mark as request.
-//   - Undeclared assignments (not covered by any rule): renew if
-//     expiring, otherwise mark current. Only included when no
-//     specific targets are given.
+//   - Undeclared assignments (not covered by any rule): when
+//     IncludeUndeclared is set, renew if expiring; otherwise mark
+//     expiring ones as skipped. Non-expiring ones are marked current.
+//     Only considered when no specific targets are given.
 func Reconcile(input ReconcileInput) []ReconcileAction {
 	threshold := time.Now().Add(input.RenewWithin)
 	targeted := len(input.Targeted) > 0
@@ -139,8 +143,20 @@ func Reconcile(input ReconcileInput) []ReconcileAction {
 				continue
 			}
 
-			if isExpiringWithin(a.ExpirationDate, threshold) {
+			if isExpiringWithin(a.ExpirationDate, threshold) && !input.IncludeUndeclared {
 				actions = append(actions, ReconcileAction{
+					Assignment: a,
+					Action:     "skipped",
+					Reason:     "expiring, undeclared",
+				})
+			} else if isExpiringWithin(a.ExpirationDate, threshold) {
+				actions = append(actions, ReconcileAction{
+					Rule: Rule{
+						Kind:       a.Kind,
+						Resource:   a.ID,
+						Permission: a.Role,
+						SelfLink:   a.SelfLink,
+					},
 					Assignment: a,
 					Action:     "renew",
 					Reason:     "expiring, undeclared",

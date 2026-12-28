@@ -434,6 +434,10 @@ func (p *APIProvider) Check(ctx context.Context, rule Rule) (*CheckResult, error
 // Apply reconciles a single rule by validating and then submitting a
 // renewal or new request via the API.
 func (p *APIProvider) Apply(ctx context.Context, rule Rule, justification string, dryRun bool) (*ApplyResult, error) {
+	if strings.TrimSpace(rule.Resource) == "" {
+		return nil, fmt.Errorf("API apply requires a resource ID")
+	}
+
 	data := templateData{
 		Identity:      p.backend.Spec.Identity,
 		Entitlement:   rule.Resource,
@@ -540,4 +544,3 @@ func (p *APIProvider) InvalidateCache() {
 	p.cached = nil
 	p.cacheMu.Unlock()
 }
-

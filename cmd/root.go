@@ -106,6 +106,26 @@ func dryRunMode() string {
 	}
 }
 
+// Values for the apply "include" setting.
+const (
+	IncludeDeclared = "declared"
+	IncludeAll      = "all"
+)
+
+// includeUndeclared reports whether apply should act on memberships
+// not covered by the policy. The default, "declared", limits actions
+// to policy rules; "all" also renews expiring undeclared memberships.
+func includeUndeclared() (bool, error) {
+	switch v := strings.ToLower(strings.TrimSpace(viper.GetString("include"))); v {
+	case "", IncludeDeclared:
+		return false, nil
+	case IncludeAll:
+		return true, nil
+	default:
+		return false, fmt.Errorf("invalid include %q: must be %q or %q", v, IncludeDeclared, IncludeAll)
+	}
+}
+
 // requireGroup returns the configured group name, or an error with
 // guidance if no group has been set via flag, env, or config.
 func requireGroup() (string, error) {

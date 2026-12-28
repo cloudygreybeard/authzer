@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -43,17 +44,21 @@ for the configured group and take corrective action:
   - Memberships that are current and valid: skip (no action needed).
 
 Portal memberships not covered by any policy rule ("undeclared") are
-still included in reconciliation: expiring undeclared memberships are
-renewed automatically using the group's default justification.
+reported but not acted on by default: expiring ones are listed as
+skipped. With --include=all, expiring undeclared memberships are also
+renewed using the group's default justification. Resources listed in
+excludeResources are never acted on. Group memberships are listed by
+get but are not renewal targets.
 
 If RESOURCE arguments are given, only matching resources from the RBAC
 policy are processed. Without arguments, all resources from the group
-binding are reconciled, plus any undeclared portal memberships.
+binding are reconciled, and undeclared memberships are reported.
 
 The dry-run mode controls execution depth:
   --dry-run=client  Resolve policy, show plan; no browser contact.
   --dry-run=server  Open tabs, fill forms, but stop before submit (default).
                     Tabs are left open for manual review and submission.
+                    API backends validate each action without submitting.
   --dry-run=none    Full execution: fill forms, submit, and close tabs.`,
 	RunE: runApply,
 }
@@ -66,6 +71,9 @@ func init() {
 	applyCmd.Flags().StringP("output", "o", "", `output format: "yaml", "json"`)
 	applyCmd.Flags().String("sort-by", "",
 		`sort order for displayed memberships: "expiry", "name" (default: policy order)`)
+	applyCmd.Flags().String("include", "",
+		`memberships to act on: "declared" (policy rules only) or "all" (also renew undeclared) (default "declared")`)
+	_ = viper.BindPFlag("include", applyCmd.Flags().Lookup("include"))
 	rootCmd.AddCommand(applyCmd)
 }
 
@@ -87,6 +95,11 @@ func runApply(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("--renew-within: %w", err)
 		}
 		renewWithinDays = d
+	}
+
+	includeAll, err := includeUndeclared()
+	if err != nil {
+		return err
 	}
 
 	group, err := requireGroup()
@@ -119,6 +132,11 @@ func runApply(cmd *cobra.Command, args []string) error {
 	logHuman("Justification: %s\n", justification)
 	logHuman("Rules:         %d (from RBAC policy)\n", len(rules))
 	logHuman("Renew within:  %d days\n", renewWithinDays)
+	if includeAll {
+		logHuman("Include:       %s\n", IncludeAll)
+	} else {
+		logHuman("Include:       %s\n", IncludeDeclared)
+	}
 	logHuman("Dry-run:       %s\n\n", mode)
 
 	auditLog.Info("apply.start", map[string]any{
@@ -128,10 +146,11 @@ func runApply(cmd *cobra.Command, args []string) error {
 		"renewWithin":   renewWithinDays,
 		"dryRun":        mode,
 		"args":          args,
+		"includeAll":    includeAll,
 	})
 
 	if mode == DryRunClient {
-		return runApplyClient(rules, justification, renewWithinDays, group, outputFormat, sortBy, args)
+		return runApplyClient(rules, justification, renewWithinDays, group, outputFormat, sortBy, args, includeAll)
 	}
 
 	if err := checkCDP(endpoint); err != nil {
@@ -165,11 +184,12 @@ func runApply(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("listing memberships: %w", err)
 	}
-	logHuman("Found %d current memberships.\n\n", len(memberships))
 
 	cacheDir := cacheDirectory()
 	membershipsCachePath := filepath.Join(cacheDir, "memberships-cache.yaml")
 	_ = writeMembershipsCache(membershipsCachePath, memberships)
+	memberships = renewableAssignments(memberships)
+	logHuman("Found %d current memberships.\n\n", len(memberships))
 
 	detailsCache, _ := readCache(filepath.Join(cacheDir, "details-cache.yaml"))
 	nameByID := buildNameLookup(detailsCache)
@@ -189,6 +209,8 @@ func runApply(cmd *cobra.Command, args []string) error {
 		RenewWithin: time.Duration(renewWithinDays) * 24 * time.Hour,
 		ExcludeList: excluded,
 		Targeted:    args,
+
+		IncludeUndeclared: includeAll,
 	}
 	allActions := Reconcile(reconcileInput)
 	actionable := ActionableItems(allActions)
@@ -201,7 +223,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 		return ""
 	}
 
-	var renewItems, requestItems, currentItems, excludedItems []summaryItem
+	var renewItems, requestItems, currentItems, skippedItems, excludedItems []summaryItem
 	for _, ra := range allActions {
 		name := ra.Rule.Resource
 		if ra.Assignment != nil {
@@ -225,16 +247,19 @@ func runApply(cmd *cobra.Command, args []string) error {
 			requestItems = append(requestItems, si)
 		case "current":
 			currentItems = append(currentItems, si)
+		case "skipped":
+			skippedItems = append(skippedItems, si)
 		case "excluded":
 			excludedItems = append(excludedItems, si)
 		}
 	}
 
 	maxName := 0
-	allSummary := make([]summaryItem, 0, len(renewItems)+len(requestItems)+len(currentItems)+len(excludedItems))
+	allSummary := make([]summaryItem, 0, len(renewItems)+len(requestItems)+len(currentItems)+len(skippedItems)+len(excludedItems))
 	allSummary = append(allSummary, renewItems...)
 	allSummary = append(allSummary, requestItems...)
 	allSummary = append(allSummary, currentItems...)
+	allSummary = append(allSummary, skippedItems...)
 	allSummary = append(allSummary, excludedItems...)
 	for _, it := range allSummary {
 		if len(it.name) > maxName {
@@ -269,11 +294,13 @@ func runApply(cmd *cobra.Command, args []string) error {
 		sortSummaryItems(renewItems, sortBy)
 		sortSummaryItems(requestItems, sortBy)
 		sortSummaryItems(currentItems, sortBy)
+		sortSummaryItems(skippedItems, sortBy)
 	}
 
 	printGroup("renew", renewItems)
 	printGroup("request", requestItems)
 	printGroup("current", currentItems)
+	printGroup("skipped", skippedItems)
 	printGroup("excluded", excludedItems)
 
 	logHuman("\n")
@@ -281,11 +308,13 @@ func runApply(cmd *cobra.Command, args []string) error {
 		len(rules), len(memberships), counts["excluded"])
 	logHuman("Renew: %d  Request: %d  Current: %d\n",
 		counts["renew"], counts["request"], counts["current"])
+	printSkippedHint(counts["skipped"])
 
 	auditLog.Info("apply.plan", map[string]any{
 		"renew":    counts["renew"],
 		"request":  counts["request"],
 		"current":  counts["current"],
+		"skipped":  counts["skipped"],
 		"excluded": counts["excluded"],
 		"policy":   len(rules),
 		"portal":   len(memberships),
@@ -315,12 +344,73 @@ func runApply(cmd *cobra.Command, args []string) error {
 	}
 
 	isDryRun := mode != DryRunNone
+	succeeded, failed, results, applyErr := executeApplyActions(ctx, provider, actionable, applyRunOptions{
+		Justification:   justification,
+		DryRun:          isDryRun,
+		Concurrency:     concurrency,
+		AcceptTerms:     acceptTerms,
+		TermsLookup:     termsLookup,
+		TermsTextLookup: termsTextLookup,
+	})
+
+	logHuman("\n")
+	if isDryRun {
+		logHuman("Done. %d prepared, %d failed.\n", succeeded, failed)
+	} else {
+		logHuman("Done. %d applied, %d failed.\n", succeeded, failed)
+	}
+
+	auditLog.Info("apply.done", map[string]any{
+		"succeeded": succeeded,
+		"failed":    failed,
+		"dryRun":    mode,
+	})
+
+	if outputFormat != "" {
+		data := ApplyData{
+			Updated:       time.Now().UTC().Format(time.RFC3339),
+			Group:         group,
+			Justification: justification,
+			DryRun:        mode,
+			TotalItems:    len(results),
+			Summary: ApplySummary{
+				Renew:   counts["renew"],
+				Request: counts["request"],
+				Current: counts["current"],
+				Failed:  failed,
+			},
+			Items: results,
+		}
+		if err := printApplyOutput(data, outputFormat); err != nil {
+			return err
+		}
+	}
+
+	return applyErr
+}
+
+type applyRunOptions struct {
+	Justification   string
+	DryRun          bool
+	Concurrency     int
+	AcceptTerms     bool
+	TermsLookup     map[string]bool
+	TermsTextLookup map[string]string
+}
+
+// executeApplyActions runs each actionable item through the provider and
+// counts a result as failed when Apply returns an error or a failed result.
+func executeApplyActions(ctx context.Context, provider Provider, actionable []ReconcileAction, opts applyRunOptions) (succeeded, failed int, results []Action, err error) {
 	var completed atomic.Int32
-	var succeeded, failed int
 	totalActions := len(actionable)
+	justification, isDryRun, acceptTerms := opts.Justification, opts.DryRun, opts.AcceptTerms
+	termsLookup, termsTextLookup := opts.TermsLookup, opts.TermsTextLookup
+	concurrency := opts.Concurrency
+	if concurrency < 1 {
+		concurrency = 1
+	}
 
 	var resultsMu sync.Mutex
-	var results []Action
 
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -371,6 +461,9 @@ applyLoop:
 				act.SelfLink = ra.Rule.SelfLink
 			}
 
+			if applyErr == nil {
+				applyErr = result.failure()
+			}
 			if applyErr != nil {
 				act.Error = applyErr.Error()
 				act.Reason = "failed"
@@ -384,18 +477,6 @@ applyLoop:
 			}
 
 			act.Reason = result.Action
-			if result.Error != nil {
-				act.Error = result.Error.Error()
-				act.Reason = "failed"
-				logHuman("  [%d/%d] %s/%s … FAILED (%s)\n", n, totalActions, ra.Action, label, result.Message)
-				auditLog.Error("apply."+ra.Action+".fail", act)
-				resultsMu.Lock()
-				failed++
-				results = append(results, act)
-				resultsMu.Unlock()
-				return
-			}
-
 			logHuman("  [%d/%d] %s/%s … %s\n", n, totalActions, ra.Action, label, result.Message)
 			auditLog.Info("apply."+ra.Action+".ok", act)
 			resultsMu.Lock()
@@ -406,38 +487,10 @@ applyLoop:
 	}
 	wg.Wait()
 
-	logHuman("\n")
-	if isDryRun {
-		logHuman("Done. %d prepared, %d failed.\n", succeeded, failed)
-	} else {
-		logHuman("Done. %d applied, %d failed.\n", succeeded, failed)
+	if failed > 0 {
+		err = fmt.Errorf("%d apply action(s) failed", failed)
 	}
-
-	auditLog.Info("apply.done", map[string]any{
-		"succeeded": succeeded,
-		"failed":    failed,
-		"dryRun":    mode,
-	})
-
-	if outputFormat != "" {
-		data := ApplyData{
-			Updated:       time.Now().UTC().Format(time.RFC3339),
-			Group:         group,
-			Justification: justification,
-			DryRun:        mode,
-			TotalItems:    len(results),
-			Summary: ApplySummary{
-				Renew:   counts["renew"],
-				Request: counts["request"],
-				Current: counts["current"],
-				Failed:  failed,
-			},
-			Items: results,
-		}
-		return printApplyOutput(data, outputFormat)
-	}
-
-	return nil
+	return succeeded, failed, results, err
 }
 
 func printApplyOutput(data ApplyData, format string) error {
@@ -471,7 +524,7 @@ func printApplyOutput(data ApplyData, format string) error {
 	return err
 }
 
-func runApplyClient(rules []Rule, justification string, renewWithinDays int, group, outputFormat, sortBy string, args []string) error {
+func runApplyClient(rules []Rule, justification string, renewWithinDays int, group, outputFormat, sortBy string, args []string, includeAll bool) error {
 	cacheDir := cacheDirectory()
 	membershipsCachePath := filepath.Join(cacheDir, "memberships-cache.yaml")
 
@@ -479,10 +532,15 @@ func runApplyClient(rules []Rule, justification string, renewWithinDays int, gro
 	if data, err := os.ReadFile(membershipsCachePath); err == nil {
 		_ = yaml.Unmarshal(data, &memberships)
 	}
+	memberships = renewableAssignments(memberships)
 
 	membershipByName := make(map[string]*Assignment, len(memberships))
+	membershipByID := make(map[string]*Assignment, len(memberships))
 	for i := range memberships {
 		membershipByName[memberships[i].Name] = &memberships[i]
+		if memberships[i].ID != "" {
+			membershipByID[memberships[i].ID] = &memberships[i]
+		}
 	}
 
 	detailsCache, _ := readCache(filepath.Join(cacheDir, "details-cache.yaml"))
@@ -501,7 +559,7 @@ func runApplyClient(rules []Rule, justification string, renewWithinDays int, gro
 		return excluded[strings.ToLower(name)]
 	}
 
-	var renewItems, requestItems, currentItems, excludedItems []summaryItem
+	var renewItems, requestItems, currentItems, skippedItems, excludedItems []summaryItem
 	var items []Action
 
 	termsNote := func(name string) string {
@@ -512,8 +570,13 @@ func runApplyClient(rules []Rule, justification string, renewWithinDays int, gro
 	}
 
 	for _, rule := range rules {
-		displayName := nameByID[rule.Resource]
-		m := membershipByName[displayName]
+		var m *Assignment
+		if displayName := nameByID[rule.Resource]; displayName != "" {
+			m = membershipByName[displayName]
+		}
+		if m == nil {
+			m = membershipByID[rule.Resource]
+		}
 		if m != nil {
 			claimedNames[m.Name] = true
 			if isExcluded(m.Name) {
@@ -580,7 +643,15 @@ func runApplyClient(rules []Rule, justification string, renewWithinDays int, gro
 			undeclared++
 			continue
 		}
-		if isExpiringWithin(m.ExpirationDate, threshold) {
+		if isExpiringWithin(m.ExpirationDate, threshold) && !includeAll {
+			skippedItems = append(skippedItems, summaryItem{
+				name: m.Name, expires: m.ExpirationDate, action: "undeclared",
+			})
+			items = append(items, Action{
+				ID: m.ID, Name: m.Name, Action: "none",
+				Reason: "skipped, expiring, undeclared", CurrentRole: m.Role,
+			})
+		} else if isExpiringWithin(m.ExpirationDate, threshold) {
 			renewItems = append(renewItems, summaryItem{
 				name: m.Name, expires: m.ExpirationDate,
 				note: termsNote(m.Name), action: "undeclared",
@@ -603,10 +674,11 @@ func runApplyClient(rules []Rule, justification string, renewWithinDays int, gro
 skipUndeclared:
 
 	maxName := 0
-	all := make([]summaryItem, 0, len(renewItems)+len(requestItems)+len(currentItems))
+	all := make([]summaryItem, 0, len(renewItems)+len(requestItems)+len(currentItems)+len(skippedItems)+len(excludedItems))
 	all = append(all, renewItems...)
 	all = append(all, requestItems...)
 	all = append(all, currentItems...)
+	all = append(all, skippedItems...)
 	all = append(all, excludedItems...)
 	for _, it := range all {
 		if len(it.name) > maxName {
@@ -641,11 +713,13 @@ skipUndeclared:
 		sortSummaryItems(renewItems, sortBy)
 		sortSummaryItems(requestItems, sortBy)
 		sortSummaryItems(currentItems, sortBy)
+		sortSummaryItems(skippedItems, sortBy)
 	}
 
 	printGroup("renew", renewItems)
 	printGroup("request", requestItems)
 	printGroup("current", currentItems)
+	printGroup("skipped", skippedItems)
 	printGroup("excluded", excludedItems)
 
 	logHuman("\n")
@@ -653,11 +727,13 @@ skipUndeclared:
 		len(rules), len(memberships), undeclared, len(excludedItems))
 	logHuman("Renew: %d  Request: %d  Current: %d\n",
 		len(renewItems), len(requestItems), len(currentItems))
+	printSkippedHint(len(skippedItems))
 
 	auditLog.Info("apply.plan", map[string]any{
 		"renew":    len(renewItems),
 		"request":  len(requestItems),
 		"current":  len(currentItems),
+		"skipped":  len(skippedItems),
 		"excluded": len(excludedItems),
 		"policy":   len(rules),
 		"portal":   len(memberships),
@@ -694,6 +770,27 @@ skipUndeclared:
 	}
 
 	return nil
+}
+
+// printSkippedHint explains why expiring undeclared memberships were
+// not acted on.
+func printSkippedHint(skipped int) {
+	if skipped == 0 {
+		return
+	}
+	logHuman("Skipped: %d expiring undeclared (use --include=all to renew them)\n", skipped)
+}
+
+// renewableAssignments drops directory group memberships, which are
+// listed for visibility but are not renewal targets.
+func renewableAssignments(memberships []Assignment) []Assignment {
+	out := make([]Assignment, 0, len(memberships))
+	for _, m := range memberships {
+		if m.Kind != "Group" {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // buildNameLookup creates a map from resource ID (slug) to display name
@@ -806,4 +903,3 @@ func parseDays(s string) (int, error) {
 	}
 	return n, nil
 }
-
