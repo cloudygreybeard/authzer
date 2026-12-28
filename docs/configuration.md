@@ -90,6 +90,8 @@ verbose: false
 policy: policy.yaml
 dry-run: server
 renewWithinDays: 30
+include: declared         # "all" also renews undeclared memberships
+excludeResources: []      # resource names apply never acts on
 
 survey:
   timeout: 120s
@@ -101,6 +103,12 @@ browser:
   userDataDir: ""           # default: ~/.config/authzer/browser-profile
   extraArgs: []
 ```
+
+`include` sets which memberships `apply` acts on. `declared` (the
+default) limits actions to policy rules and reports expiring undeclared
+memberships as skipped. `all` also renews them. `excludeResources` lists
+resource names (case-insensitive) that `apply` reports as excluded and
+never acts on.
 
 ### Browser section
 

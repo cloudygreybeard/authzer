@@ -22,7 +22,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -403,6 +405,67 @@ func TestAPIProviderApplyValidationFailure(t *testing.T) {
 	}
 	if result.Action != "failed" {
 		t.Errorf("action = %q, want %q", result.Action, "failed")
+	}
+}
+
+func TestAPIProviderUndeclaredRenewalRejected(t *testing.T) {
+	var validatePath string
+	var requested []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = append(requested, r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "res-extra") {
+			t.Errorf("validation request does not identify the resource: %s", body)
+		}
+		http.Error(w, "validation rejected", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	backend := testBackend(srv.URL)
+	validatePath = backend.Spec.Endpoints.Validate.Path
+
+	expiry := time.Now().Add(time.Hour).Format(time.RFC3339)
+	actions := ActionableItems(Reconcile(ReconcileInput{
+		Assignments: renewableAssignments([]Assignment{
+			{ID: "res-extra", Name: "Extra resource", Role: "ReadWrite", Kind: "Resource", ExpirationDate: expiry},
+			{ID: "group-extra", Name: "Extra group", Kind: "Group", ExpirationDate: expiry},
+		}),
+		RenewWithin:       24 * time.Hour,
+		IncludeUndeclared: true,
+	}))
+	if len(actions) != 1 {
+		t.Fatalf("expected one renewal, got %+v", actions)
+	}
+
+	provider := newAPIProviderHTTP(backend, srv.Client(), nil)
+	succeeded, failed, results, err := executeApplyActions(context.Background(), provider, actions, applyRunOptions{
+		Justification: "test justification",
+		DryRun:        true,
+		Concurrency:   1,
+	})
+	if err == nil {
+		t.Fatal("expected apply to return an error for the rejected validation")
+	}
+	if succeeded != 0 || failed != 1 {
+		t.Fatalf("succeeded=%d failed=%d, want 0 and 1", succeeded, failed)
+	}
+	if len(results) != 1 || results[0].Reason != "failed" || !strings.Contains(results[0].Error, "validation failed (400)") {
+		t.Fatalf("expected a failed result for the HTTP 400, got %+v", results)
+	}
+	if len(requested) != 1 || requested[0] != validatePath {
+		t.Fatalf("dry-run should only call the validate endpoint, got %v", requested)
+	}
+}
+
+func TestAPIProviderApplyRequiresResourceID(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("sent a request without a resource ID: %s", r.URL.Path)
+		http.Error(w, "unexpected request", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	provider := newAPIProviderHTTP(testBackend(srv.URL), srv.Client(), nil)
+	if _, err := provider.Apply(context.Background(), Rule{}, "test justification", true); err == nil {
+		t.Fatal("expected an error for a missing resource ID")
 	}
 }
 

@@ -110,6 +110,9 @@ authzer apply --accept-terms
 # Reconcile: full execution (fill, submit, close)
 authzer apply --dry-run=none
 
+# Reconcile: also renew expiring memberships not in the policy
+authzer apply --include=all
+
 # Launch a browser with CDP remote debugging enabled
 authzer launch
 
@@ -213,6 +216,27 @@ The shipped default is `server`. Users who are confident in their
 configuration and prefer fully automated renewals can set `dry-run: none`
 in their config and override with `--dry-run=server` when they want to
 review.
+
+With an API backend, a server dry run validates each action without
+submitting it. Rejected actions are counted as failures and cause `apply`
+to exit nonzero. Group memberships reported by `get` are shown for
+visibility but are not renewal targets.
+
+### Undeclared memberships
+
+Memberships that no policy rule covers are "undeclared". By default
+(`--include=declared`), `apply` acts only on the policy: undeclared
+memberships are listed for visibility, and expiring ones are reported as
+skipped rather than renewed. Use `--include=all` to also renew expiring
+undeclared memberships with the group's justification. The setting can
+be pinned in `config.yaml` or set with `AUTHZER_INCLUDE`:
+
+```yaml
+include: declared   # or "all"
+```
+
+Resources named in `excludeResources` are never acted on, whichever
+setting is used.
 
 ### Terms and conditions
 

@@ -45,6 +45,19 @@ type ApplyResult struct {
 	Error   error
 }
 
+func (r *ApplyResult) failure() error {
+	if r == nil {
+		return fmt.Errorf("provider returned no apply result")
+	}
+	if r.Error != nil {
+		return r.Error
+	}
+	if r.Action == "failed" {
+		return fmt.Errorf("%s", r.Message)
+	}
+	return nil
+}
+
 // Provider is the interface that backends implement to list, check, and
 // reconcile access assignments. Each provider handles one or more Rule
 // kinds (e.g. "Entitlement", "EntraGroup", "AzureRoleAssignment").
