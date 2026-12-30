@@ -459,6 +459,9 @@ func (p *APIProvider) Apply(ctx context.Context, rule Rule, justification string
 		logV(3, "api: validate %s -> %d", rule.Resource, status)
 
 		if status < 200 || status >= 300 {
+			if res := responseRuleResult(rule, ep, status, respBody); res != nil {
+				return res, nil
+			}
 			return &ApplyResult{
 				Rule:    rule,
 				Action:  "failed",
@@ -518,6 +521,9 @@ func (p *APIProvider) Apply(ctx context.Context, rule Rule, justification string
 	})
 
 	if status < 200 || status >= 300 {
+		if res := responseRuleResult(rule, ep, status, respBody); res != nil {
+			return res, nil
+		}
 		return &ApplyResult{
 			Rule:    rule,
 			Action:  "failed",
@@ -535,6 +541,30 @@ func (p *APIProvider) Apply(ctx context.Context, rule Rule, justification string
 		Action:  "renewed",
 		Message: fmt.Sprintf("submitted via API (%d)", status),
 	}, nil
+}
+
+// responseRuleResult classifies a non-2xx response using the endpoint's
+// response rules. It returns nil when no rule matches.
+func responseRuleResult(rule Rule, ep APIEndpoint, status int, respBody []byte) *ApplyResult {
+	r := ep.matchResponseRule(respBody)
+	if r == nil {
+		return nil
+	}
+	msg := r.Message
+	if msg == "" {
+		msg = "a request is already awaiting approval"
+	}
+	auditLog.Info("api.response."+r.Outcome, map[string]any{
+		"resource": rule.Resource,
+		"path":     ep.Path,
+		"status":   status,
+		"body":     truncateForLog(respBody, 256),
+	})
+	return &ApplyResult{
+		Rule:    rule,
+		Action:  r.Outcome,
+		Message: fmt.Sprintf("%s: %s (%d)", r.Outcome, msg, status),
+	}
 }
 
 // InvalidateCache clears the cached assignment list so the next List

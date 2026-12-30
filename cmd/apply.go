@@ -344,7 +344,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 	}
 
 	isDryRun := mode != DryRunNone
-	succeeded, failed, results, applyErr := executeApplyActions(ctx, provider, actionable, applyRunOptions{
+	succeeded, pending, failed, results, applyErr := executeApplyActions(ctx, provider, actionable, applyRunOptions{
 		Justification:   justification,
 		DryRun:          isDryRun,
 		Concurrency:     concurrency,
@@ -354,14 +354,19 @@ func runApply(cmd *cobra.Command, args []string) error {
 	})
 
 	logHuman("\n")
+	verb := "applied"
 	if isDryRun {
-		logHuman("Done. %d prepared, %d failed.\n", succeeded, failed)
+		verb = "prepared"
+	}
+	if pending > 0 {
+		logHuman("Done. %d %s, %d pending, %d failed.\n", succeeded, verb, pending, failed)
 	} else {
-		logHuman("Done. %d applied, %d failed.\n", succeeded, failed)
+		logHuman("Done. %d %s, %d failed.\n", succeeded, verb, failed)
 	}
 
 	auditLog.Info("apply.done", map[string]any{
 		"succeeded": succeeded,
+		"pending":   pending,
 		"failed":    failed,
 		"dryRun":    mode,
 	})
@@ -377,6 +382,7 @@ func runApply(cmd *cobra.Command, args []string) error {
 				Renew:   counts["renew"],
 				Request: counts["request"],
 				Current: counts["current"],
+				Pending: pending,
 				Failed:  failed,
 			},
 			Items: results,
@@ -399,8 +405,9 @@ type applyRunOptions struct {
 }
 
 // executeApplyActions runs each actionable item through the provider and
-// counts a result as failed when Apply returns an error or a failed result.
-func executeApplyActions(ctx context.Context, provider Provider, actionable []ReconcileAction, opts applyRunOptions) (succeeded, failed int, results []Action, err error) {
+// counts a result as failed when Apply returns an error or a failed result,
+// or as pending when a response rule classified it so.
+func executeApplyActions(ctx context.Context, provider Provider, actionable []ReconcileAction, opts applyRunOptions) (succeeded, pending, failed int, results []Action, err error) {
 	var completed atomic.Int32
 	totalActions := len(actionable)
 	justification, isDryRun, acceptTerms := opts.Justification, opts.DryRun, opts.AcceptTerms
@@ -478,8 +485,15 @@ applyLoop:
 
 			act.Reason = result.Action
 			logHuman("  [%d/%d] %s/%s … %s\n", n, totalActions, ra.Action, label, result.Message)
-			auditLog.Info("apply."+ra.Action+".ok", act)
 			resultsMu.Lock()
+			if result.Action == ResponseOutcomePending {
+				auditLog.Info("apply."+ra.Action+".pending", act)
+				pending++
+				results = append(results, act)
+				resultsMu.Unlock()
+				return
+			}
+			auditLog.Info("apply."+ra.Action+".ok", act)
 			succeeded++
 			results = append(results, act)
 			resultsMu.Unlock()
@@ -490,7 +504,7 @@ applyLoop:
 	if failed > 0 {
 		err = fmt.Errorf("%d apply action(s) failed", failed)
 	}
-	return succeeded, failed, results, err
+	return succeeded, pending, failed, results, err
 }
 
 func printApplyOutput(data ApplyData, format string) error {

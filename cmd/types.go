@@ -14,7 +14,11 @@
 
 package cmd
 
-import "gopkg.in/yaml.v3"
+import (
+	"regexp"
+
+	"gopkg.in/yaml.v3"
+)
 
 // APIVersion is the schema version for config and output documents.
 const APIVersion = "authzer/v1alpha1"
@@ -287,6 +291,7 @@ type ApplySummary struct {
 	Renew   int `yaml:"renew" json:"renew"`
 	Request int `yaml:"request" json:"request"`
 	Current int `yaml:"current" json:"current"`
+	Pending int `yaml:"pending,omitempty" json:"pending,omitempty"`
 	Failed  int `yaml:"failed" json:"failed"`
 }
 
@@ -350,4 +355,24 @@ type APIEndpoint struct {
 	Path         string            `yaml:"path"`
 	BodyTemplate string            `yaml:"bodyTemplate,omitempty"`
 	FieldMap     map[string]string `yaml:"fieldMap,omitempty"`
+	// ResponseRules classify non-2xx responses whose body matches a
+	// pattern, e.g. to report a request awaiting approval as pending
+	// rather than failed. The first matching rule wins.
+	ResponseRules []APIResponseRule `yaml:"responseRules,omitempty"`
+}
+
+// Supported APIResponseRule outcomes.
+const (
+	ResponseOutcomePending = "pending"
+)
+
+// APIResponseRule maps a non-2xx response body matching Match (a Go
+// regular expression) to Outcome. Message, if set, replaces the default
+// human-readable description.
+type APIResponseRule struct {
+	Match   string `yaml:"match"`
+	Outcome string `yaml:"outcome"`
+	Message string `yaml:"message,omitempty"`
+
+	re *regexp.Regexp
 }

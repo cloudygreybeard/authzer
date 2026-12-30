@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
@@ -71,5 +72,60 @@ func loadAPIBackend() (*APIBackend, error) {
 		return nil, fmt.Errorf("spec.endpoints.submit.path is required in %s", path)
 	}
 
+	eps := map[string]*APIEndpoint{
+		"list":        &ab.Spec.Endpoints.List,
+		"checkStatus": &ab.Spec.Endpoints.CheckStatus,
+		"validate":    &ab.Spec.Endpoints.Validate,
+		"submit":      &ab.Spec.Endpoints.Submit,
+	}
+	for name, ep := range eps {
+		if err := ep.compileResponseRules(); err != nil {
+			return nil, fmt.Errorf("spec.endpoints.%s.%w in %s", name, err, path)
+		}
+	}
+
 	return &ab, nil
+}
+
+// compileResponseRules validates and compiles the endpoint's response
+// rules. It is idempotent.
+func (ep *APIEndpoint) compileResponseRules() error {
+	for i := range ep.ResponseRules {
+		r := &ep.ResponseRules[i]
+		switch r.Outcome {
+		case ResponseOutcomePending:
+		default:
+			return fmt.Errorf("responseRules[%d].outcome: unsupported value %q (supported: %s)", i, r.Outcome, ResponseOutcomePending)
+		}
+		if r.Match == "" {
+			return fmt.Errorf("responseRules[%d].match is required", i)
+		}
+		re, err := regexp.Compile(r.Match)
+		if err != nil {
+			return fmt.Errorf("responseRules[%d].match: %v", i, err)
+		}
+		r.re = re
+	}
+	return nil
+}
+
+// matchResponseRule returns the first response rule whose pattern
+// matches body, or nil.
+func (ep *APIEndpoint) matchResponseRule(body []byte) *APIResponseRule {
+	for i := range ep.ResponseRules {
+		r := &ep.ResponseRules[i]
+		re := r.re
+		if re == nil {
+			// Not loaded via loadAPIBackend; compile locally rather than
+			// mutating the shared rule from concurrent Apply calls.
+			var err error
+			if re, err = regexp.Compile(r.Match); err != nil || r.Match == "" {
+				continue
+			}
+		}
+		if re.Match(body) {
+			return r
+		}
+	}
+	return nil
 }
