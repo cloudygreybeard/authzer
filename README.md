@@ -222,6 +222,22 @@ submitting it. Rejected actions are counted as failures and cause `apply`
 to exit nonzero. Group memberships reported by `get` are shown for
 visibility but are not renewal targets.
 
+Some rejections are expected, for example when an earlier request is
+still awaiting approval. An API backend endpoint (`validate` or
+`submit`) can list `responseRules` to recognise these. A non-2xx response
+whose body matches a rule's regular expression is reported as `pending`
+instead of failed and does not cause a nonzero exit:
+
+```yaml
+validate:
+  method: POST
+  path: /api/validate
+  responseRules:
+    - match: "(?i)pending request"
+      outcome: pending                 # the only supported outcome
+      message: awaiting approval       # optional
+```
+
 ### Undeclared memberships
 
 Memberships that no policy rule covers are "undeclared". By default

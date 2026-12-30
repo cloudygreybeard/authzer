@@ -40,7 +40,7 @@ type CheckResult struct {
 // ApplyResult reports the outcome of a reconciliation action.
 type ApplyResult struct {
 	Rule    Rule
-	Action  string // "created", "renewed", "already-satisfied", "failed"
+	Action  string // "created", "renewed", "already-satisfied", "pending", "failed"
 	Message string
 	Error   error
 }

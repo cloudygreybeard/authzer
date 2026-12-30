@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 )
 
@@ -437,7 +438,7 @@ func TestAPIProviderUndeclaredRenewalRejected(t *testing.T) {
 	}
 
 	provider := newAPIProviderHTTP(backend, srv.Client(), nil)
-	succeeded, failed, results, err := executeApplyActions(context.Background(), provider, actions, applyRunOptions{
+	succeeded, _, failed, results, err := executeApplyActions(context.Background(), provider, actions, applyRunOptions{
 		Justification: "test justification",
 		DryRun:        true,
 		Concurrency:   1,
@@ -453,6 +454,109 @@ func TestAPIProviderUndeclaredRenewalRejected(t *testing.T) {
 	}
 	if len(requested) != 1 || requested[0] != validatePath {
 		t.Fatalf("dry-run should only call the validate endpoint, got %v", requested)
+	}
+}
+
+func TestAPIProviderPendingResponseRule(t *testing.T) {
+	var requested []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = append(requested, r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case strings.Contains(string(body), "res-pending"):
+			http.Error(w, `{"errors":["Member has pending request for res-pending"]}`, http.StatusBadRequest)
+		case strings.Contains(string(body), "res-other"):
+			http.Error(w, `{"errors":["Member is not eligible"]}`, http.StatusBadRequest)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+	backend := testBackend(srv.URL)
+	backend.Spec.Endpoints.Validate.ResponseRules = []APIResponseRule{
+		{Match: `(?i)pending request`, Outcome: ResponseOutcomePending},
+	}
+	provider := newAPIProviderHTTP(backend, srv.Client(), nil)
+
+	actions := []ReconcileAction{
+		{Action: "renew", Rule: Rule{Resource: "res-pending", Permission: "Reader"}},
+		{Action: "renew", Rule: Rule{Resource: "res-other", Permission: "Reader"}},
+	}
+	succeeded, pending, failed, results, err := executeApplyActions(context.Background(), provider, actions, applyRunOptions{
+		Justification: "test justification",
+		Concurrency:   1,
+	})
+	if succeeded != 0 || pending != 1 || failed != 1 {
+		t.Fatalf("succeeded=%d pending=%d failed=%d, want 0, 1 and 1", succeeded, pending, failed)
+	}
+	if err == nil {
+		t.Fatal("expected an error for the unmatched rejection")
+	}
+	byID := map[string]Action{}
+	for _, r := range results {
+		byID[r.ID] = r
+	}
+	if got := byID["res-pending"]; got.Reason != "pending" || got.Error != "" {
+		t.Errorf("res-pending = %+v, want reason pending without error", got)
+	}
+	if got := byID["res-other"]; got.Reason != "failed" {
+		t.Errorf("res-other = %+v, want reason failed", got)
+	}
+	for _, path := range requested {
+		if path == backend.Spec.Endpoints.Submit.Path {
+			t.Errorf("submit must not be called after a rejected validation")
+		}
+	}
+
+	_, pending, failed, _, err = executeApplyActions(context.Background(), provider, actions[:1], applyRunOptions{Concurrency: 1})
+	if err != nil || pending != 1 || failed != 0 {
+		t.Fatalf("pending-only run: pending=%d failed=%d err=%v, want 1, 0 and nil", pending, failed, err)
+	}
+}
+
+func TestLoadAPIBackendResponseRules(t *testing.T) {
+	write := func(t *testing.T, rules string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "api-backend.yaml")
+		doc := `apiVersion: ` + APIVersion + `
+kind: APIBackend
+metadata:
+  name: test
+spec:
+  baseURL: https://api.example.com
+  endpoints:
+    list: {method: POST, path: /list}
+    submit: {method: POST, path: /submit}
+    validate:
+      method: POST
+      path: /validate
+      responseRules:
+` + rules
+		if err := os.WriteFile(path, []byte(doc), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	defer viper.Set("apiBackend", "")
+
+	viper.Set("apiBackend", write(t, "        - {match: 'pending request', outcome: pending}\n"))
+	ab, err := loadAPIBackend()
+	if err != nil {
+		t.Fatalf("valid rules: %v", err)
+	}
+	if ab.Spec.Endpoints.Validate.matchResponseRule([]byte("has pending request")) == nil {
+		t.Error("expected the compiled rule to match")
+	}
+
+	for name, rules := range map[string]string{
+		"unknown outcome": "        - {match: 'x', outcome: ignored}\n",
+		"bad regex":       "        - {match: '(', outcome: pending}\n",
+		"empty match":     "        - {outcome: pending}\n",
+	} {
+		viper.Set("apiBackend", write(t, rules))
+		if _, err := loadAPIBackend(); err == nil || !strings.Contains(err.Error(), "spec.endpoints.validate.responseRules[0]") {
+			t.Errorf("%s: err = %v, want a responseRules error", name, err)
+		}
 	}
 }
 
